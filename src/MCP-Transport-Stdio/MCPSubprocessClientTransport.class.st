@@ -30,6 +30,12 @@ MCPSubprocessClientTransport class >> command: executableString arguments: anArg
 		  yourself
 ]
 
+{ #category : 'testing' }
+MCPSubprocessClientTransport class >> isSupportedOnCurrentPlatform [
+
+	^ MCPPosixSyncLibrary isSubprocessAvailable
+]
+
 { #category : 'accessing' }
 MCPSubprocessClientTransport >> arguments [
 
@@ -114,6 +120,9 @@ MCPSubprocessClientTransport >> ensureSpawned [
 
 	| posix inPipe outPipe actions actionsReady pidBuf execPtr argvStrings envStrings allocatedStrings argvPtr envpPtr ptrSize rc |
 	(childPid notNil and: [ childPid > 0 ]) ifTrue: [ ^ self ].
+	self class isSupportedOnCurrentPlatform ifFalse: [
+		MCPError signalInternalError:
+			'POSIX subprocess stdio MCP transport is unavailable on this runtime (e.g. WebAssembly); use MCPLoopbackTransport or MCPStreamableHttpClientTransport.' ].
 	(executable isNil or: [ executable isEmpty ]) ifTrue: [
 		MCPError signalInvalidParams: 'MCPSubprocessClientTransport requires an executable.' ].
 	posix := MCPPosixSyncLibrary uniqueInstance.

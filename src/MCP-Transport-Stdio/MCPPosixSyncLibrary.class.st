@@ -12,6 +12,22 @@ Class {
 	#package : 'MCP-Transport-Stdio'
 }
 
+{ #category : 'testing' }
+MCPPosixSyncLibrary class >> isSubprocessAvailable [
+	"Answer true only on native POSIX runtimes where LibC provides posix_spawnp(3) (false on Windows and Emscripten WebAssembly)."
+
+	| isWin addr |
+	isWin := [ OSPlatform current isWindows ] on: Error do: [ false ].
+	isWin ifTrue: [ ^ false ].
+	addr := [
+		        ExternalAddress
+			        loadSymbol: 'posix_spawnp'
+			        module: self uniqueInstance libraryName ]
+		        on: Error
+		        do: [ nil ].
+	^ addr notNil and: [ addr isNull not ]
+]
+
 { #category : 'ffi-functions' }
 MCPPosixSyncLibrary class >> resolvedReadExternalFunction [
 

@@ -198,7 +198,7 @@ MCPStdioAndPharoToolsTest >> testLivePharoToolsCapabilityProfilesWorkerSafetyAnd
 MCPStdioAndPharoToolsTest >> testPosixSubprocessClientDoesNotFreezeVmSchedulerWhileBlockedOnRead [
 
 	| script ticks ticker running transport client tools echoText |
-	OSPlatform current isWindows ifTrue: [ ^ self skip ].
+	MCPSubprocessClientTransport isSupportedOnCurrentPlatform ifFalse: [ ^ self skip ].
 	"Minimal POSIX python3 stdio MCP server that sleeps 180 ms before answering tools/call, while a 15 ms Pharo ticker verifies the VM scheduler keeps ticking freely during TFWorker read(2)."
 	script := 'import sys, json, time
 for line in sys.stdin:
@@ -283,7 +283,7 @@ MCPStdioAndPharoToolsTest >> testMultiWorkerConcurrencyInterleavedNotificationsL
 	self assert: (((srv jsonCodec decode: outLines first) at: 'error') at: 'code') equals: -32700.
 	self assert: ((srv jsonCodec decode: outLines second) at: 'id') equals: 99.
 
-	OSPlatform current isWindows ifTrue: [ ^ self ].
+	MCPSubprocessClientTransport isSupportedOnCurrentPlatform ifFalse: [ ^ self ].
 
 	"2. H1 + H6: Two concurrent subprocesses use independent OS threads, and interleaved server notifications do not desynchronize IDs"
 	slowScript := 'import sys, json, time
@@ -688,7 +688,7 @@ MCPStdioAndPharoToolsTest >> testBuiltInPharoToolsRejectUndeclaredExtraArguments
 		do: [ :err | self assert: err code equals: -32602 ].
 
 	"M2 (transport-side): a normal JSON-RPC -32602 error response from a subprocess leaves childPid and connectionGeneration untouched."
-	OSPlatform current isWindows ifTrue: [ ^ self ].
+	MCPSubprocessClientTransport isSupportedOnCurrentPlatform ifFalse: [ ^ self ].
 	script := 'import os, sys, json
 for line in sys.stdin:
     msg = json.loads(line)
@@ -751,7 +751,7 @@ MCPStdioAndPharoToolsTest >> testTerminatingSubprocessCallerMidRequestClosesTran
 	self assert: httpTr sessionId isNil.
 	self assert: httpTr connectionGeneration equals: 1.
 
-	OSPlatform current isWindows ifTrue: [ ^ self ].
+	MCPSubprocessClientTransport isSupportedOnCurrentPlatform ifFalse: [ ^ self ].
 	script := 'import sys, json, time
 initialized = False
 for line in sys.stdin:
