@@ -64,6 +64,16 @@ MCPTool >> asGeminiFunctionDeclaration [
 ]
 
 { #category : 'converting' }
+MCPTool >> asGeminiJsonSchemaFunctionDeclaration [
+
+	^ OrderedDictionary new
+		  at: 'name' put: name;
+		  at: 'description' put: (description ifNil: [ '' ]);
+		  at: 'parametersJsonSchema' put: self inputSchema;
+		  yourself
+]
+
+{ #category : 'converting' }
 MCPTool >> asMcpDictionary [
 
 	| dict |

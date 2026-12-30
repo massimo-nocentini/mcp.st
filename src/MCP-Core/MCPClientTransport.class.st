@@ -19,6 +19,13 @@ MCPClientTransport >> close [
 	"Subclasses release sockets, pipes, or child processes."
 ]
 
+{ #category : 'testing' }
+MCPClientTransport >> connectionGeneration [
+	"Monotonic counter incremented whenever a stateful stream/subprocess transport closes so stateful legacy clients know to re-run initialize on respawn."
+
+	^ 0
+]
+
 { #category : 'notifications' }
 MCPClientTransport >> handleServerNotification: aDictionary [
 

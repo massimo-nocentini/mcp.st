@@ -43,19 +43,20 @@ MCPWorkbenchPresenter >> defaultLayout [
 		  spacing: 6;
 		  add: (SpBoxLayout newLeftToRight
 				   spacing: 6;
+				   vAlignCenter;
 				   add: (self newLabel label: 'Port:') expand: false;
-				   add: portInput width: 80;
+				   add: portInput withConstraints: [ :c | c width: 80; height: 28 ];
 				   add: (self newLabel label: 'Profile:') expand: false;
-				   add: profileDropList width: 150;
-				   add: startButton width: 90;
-				   add: stopButton width: 90;
-				   add: refreshButton width: 90;
+				   add: profileDropList withConstraints: [ :c | c width: 150; height: 28 ];
+				   add: startButton withConstraints: [ :c | c width: 82; height: 28 ];
+				   add: stopButton withConstraints: [ :c | c width: 82; height: 28 ];
+				   add: refreshButton withConstraints: [ :c | c width: 88; height: 28 ];
 				   add: statusLabel;
 				   yourself)
-		  expand: false;
-		  add: (self newLabel label: 'Client Configuration JSON (127.0.0.1):') expand: false;
+		  height: 32;
+		  add: (self newLabel label: 'Client Configuration JSON (127.0.0.1):') height: 22;
 		  add: configText height: 110;
-		  add: (self newLabel label: 'Recent JSON-RPC 2.0 Traffic:') expand: false;
+		  add: (self newLabel label: 'Recent JSON-RPC 2.0 Traffic:') height: 22;
 		  add: trafficTable;
 		  yourself
 ]

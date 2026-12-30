@@ -338,3 +338,93 @@ MCPProtocolAndHttpTest >> testStateless2026DiscoverHeadersCacheMetadataAndErrorC
 		self assert: getResp statusLine code equals: 405 ]
 		ensure: [ http stop ]
 ]
+
+{ #category : 'tests' }
+MCPProtocolAndHttpTest >> testStatelessHttpNotificationsCancelledIgnoresAmbiguousSharedBearerScopeAndCancelsUnambiguousSingleMatch [
+
+	| srv startedA doneA respA sideEffectA startedB doneB respB sideEffectB sharedHeaders callHeadersA callHeadersB cancelHeaders bodyA bodyB cancelBody ambigCancelResp unambigCancelResp decodedA decodedB |
+	srv := (MCPServer new
+		        serverName: 'shared-bearer-stateless';
+		        capabilityProfile: #development;
+		        yourself).
+	startedA := Semaphore new.
+	doneA := Semaphore new.
+	sideEffectA := false.
+	srv addTool: ((MCPTool
+			  named: 'slow_host_a'
+			  description: 'Host A tool'
+			  handler: [ :args |
+				  startedA signal.
+				  (Delay forMilliseconds: 250) wait.
+				  sideEffectA := true.
+				  'host-a-done' ])
+			 requiredProfile: #development;
+			 yourself).
+
+	startedB := Semaphore new.
+	doneB := Semaphore new.
+	sideEffectB := false.
+	srv addTool: ((MCPTool
+			  named: 'slow_host_b'
+			  description: 'Host B tool'
+			  handler: [ :args |
+				  startedB signal.
+				  (Delay forMilliseconds: 950) wait.
+				  sideEffectB := true.
+				  'host-b-done' ])
+			 requiredProfile: #development;
+			 yourself).
+
+	"Both stateless HTTP hosts share the exact same Authorization: Bearer token and omit X-Mcp-Client-Scope, and both send JSON-RPC id = 1."
+	sharedHeaders := OrderedDictionary new
+		                 at: 'Authorization' put: 'Bearer ' , srv authToken;
+		                 at: 'MCP-Protocol-Version' put: '2026-07-28';
+		                 yourself.
+	callHeadersA := sharedHeaders copy
+		                at: 'Mcp-Method' put: 'tools/call';
+		                at: 'Mcp-Name' put: 'slow_host_a';
+		                yourself.
+	callHeadersB := sharedHeaders copy
+		                at: 'Mcp-Method' put: 'tools/call';
+		                at: 'Mcp-Name' put: 'slow_host_b';
+		                yourself.
+	cancelHeaders := sharedHeaders copy
+		                 at: 'Mcp-Method' put: 'notifications/cancelled';
+		                 yourself.
+
+	bodyA := '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"slow_host_a","arguments":{},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}'.
+	bodyB := '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"slow_host_b","arguments":{},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}'.
+	cancelBody := '{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}'.
+
+	[
+		respA := srv handleHttpJsonBody: bodyA headers: callHeadersA.
+		doneA signal ] fork.
+	[
+		respB := srv handleHttpJsonBody: bodyB headers: callHeadersB.
+		doneB signal ] fork.
+
+	self deny: (startedA waitTimeoutMilliseconds: 1000).
+	self deny: (startedB waitTimeoutMilliseconds: 1000).
+
+	"1. Ambiguous (2 active workers matching fallback Authorization scope + id=1): notifications/cancelled MUST be ignored so neither host cancels the other!"
+	ambigCancelResp := srv handleHttpJsonBody: cancelBody headers: cancelHeaders.
+	self assert: (ambigCancelResp at: #status) equals: 202.
+
+	"Host A finishes normally without cancellation."
+	self deny: (doneA waitTimeoutMilliseconds: 1000).
+	self assert: sideEffectA.
+	decodedA := srv jsonCodec decode: (respA at: #body).
+	self assert: (((decodedA at: 'result') at: 'isError') ifNil: [ false ]) equals: false.
+	self
+		assert: ((((decodedA at: 'result') at: 'content') first) at: 'text')
+		equals: 'host-a-done'.
+
+	"2. Now only Host B remains active for (Authorization scope, id=1) -> 1 unambiguous match! Sending notifications/cancelled now cancels Host B immediately."
+	unambigCancelResp := srv handleHttpJsonBody: cancelBody headers: cancelHeaders.
+	self assert: (unambigCancelResp at: #status) equals: 202.
+	self deny: (doneB waitTimeoutMilliseconds: 500).
+	decodedB := srv jsonCodec decode: (respB at: #body).
+	self assert: ((decodedB at: 'result') at: 'isError') equals: true.
+	(Delay forMilliseconds: 800) wait.
+	self deny: sideEffectB
+]

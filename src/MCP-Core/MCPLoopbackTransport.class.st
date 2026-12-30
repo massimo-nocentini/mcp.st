@@ -7,7 +7,8 @@ Class {
 	#instVars : [
 		'server',
 		'sessionId',
-		'authToken'
+		'authToken',
+		'clientScopeId'
 	],
 	#category : 'MCP-Core-Transport',
 	#package : 'MCP-Core',
@@ -34,6 +35,19 @@ MCPLoopbackTransport >> authToken: aStringOrNil [
 	authToken := aStringOrNil
 ]
 
+{ #category : 'accessing' }
+MCPLoopbackTransport >> clientScopeId [
+
+	^ clientScopeId ifNil: [ clientScopeId := UUID new asString ]
+]
+
+{ #category : 'initialization' }
+MCPLoopbackTransport >> initialize [
+
+	super initialize.
+	clientScopeId := UUID new asString
+]
+
 { #category : 'sending' }
 MCPLoopbackTransport >> sendJson: aJsonString headers: aHeadersDictionary [
 
@@ -42,6 +56,8 @@ MCPLoopbackTransport >> sendJson: aJsonString headers: aHeadersDictionary [
 	aHeadersDictionary ifNotNil: [
 		aHeadersDictionary keysAndValuesDo: [ :k :v |
 			reqHeaders at: k asString put: v asString ] ].
+	(reqHeaders keys anySatisfy: [ :k | k asString asLowercase = 'x-mcp-client-scope' ])
+		ifFalse: [ reqHeaders at: 'X-Mcp-Client-Scope' put: self clientScopeId ].
 	(sessionId notNil and: [ (reqHeaders includesKey: 'Mcp-Session-Id') not ]) ifTrue: [
 		reqHeaders at: 'Mcp-Session-Id' put: sessionId ].
 	(authToken notNil and: [ (reqHeaders includesKey: 'Authorization') not ]) ifTrue: [

@@ -46,7 +46,10 @@ MCPLegacySessionProtocol >> dispatchMessage: anMCPJsonRpcMessage headers: aHeade
 					httpStatus: 400 ] ].
 	anMCPJsonRpcMessage isNotification ifTrue: [
 		isHttpBoolean ifTrue: [ server validateLegacySessionHeaderIn: aHeadersDictionary ].
-		self handleNotification: anMCPJsonRpcMessage.
+		self
+			handleNotification: anMCPJsonRpcMessage
+			headers: aHeadersDictionary
+			isHttp: isHttpBoolean.
 		^ nil ].
 	anMCPJsonRpcMessage isResponse ifTrue: [
 		isHttpBoolean ifTrue: [ server validateLegacySessionHeaderIn: aHeadersDictionary ].
@@ -62,7 +65,17 @@ MCPLegacySessionProtocol >> dispatchMessage: anMCPJsonRpcMessage headers: aHeade
 		^ self handleInitialize: params responseHeaders: responseHeaders isHttp: isHttpBoolean ].
 	method = 'ping' ifTrue: [ ^ OrderedDictionary new ].
 	method = 'tools/list' ifTrue: [ ^ server buildToolsListResultModern: false ].
-	method = 'tools/call' ifTrue: [ ^ server buildToolsCallResultFor: params modern: false ].
+	method = 'tools/call' ifTrue: [
+		| scopeKey |
+		scopeKey := server
+			            resolveClientScopeFromHeaders: aHeadersDictionary
+			            isHttp: isHttpBoolean
+			            modern: false.
+		^ server
+			  buildToolsCallResultFor: params
+			  modern: false
+			  requestId: anMCPJsonRpcMessage id
+			  scope: scopeKey ].
 	method = 'resources/list' ifTrue: [ ^ server buildResourcesListResultModern: false ].
 	method = 'resources/templates/list' ifTrue: [
 		^ server buildResourceTemplatesListResultModern: false ].
@@ -97,8 +110,28 @@ MCPLegacySessionProtocol >> handleInitialize: paramsDict responseHeaders: respon
 
 { #category : 'handlers' }
 MCPLegacySessionProtocol >> handleNotification: anMCPJsonRpcMessage [
-	"Accept notifications/initialized, notifications/cancelled, notifications/roots/list_changed quietly."
 
+	^ self
+		  handleNotification: anMCPJsonRpcMessage
+		  headers: OrderedDictionary new
+		  isHttp: false
+]
+
+{ #category : 'handlers' }
+MCPLegacySessionProtocol >> handleNotification: anMCPJsonRpcMessage headers: aHeadersDictionary isHttp: isHttpBoolean [
+	"Accept notifications/initialized, notifications/cancelled (strictly scoped by clientScope + requestId), notifications/roots/list_changed."
+
+	anMCPJsonRpcMessage method = 'notifications/cancelled' ifTrue: [
+		| rawParams reqId scopeKey |
+		rawParams := anMCPJsonRpcMessage params.
+		reqId := rawParams isDictionary
+			         ifTrue: [ rawParams at: 'requestId' ifAbsent: [ nil ] ]
+			         ifFalse: [ nil ].
+		scopeKey := server
+			            resolveClientScopeFromHeaders: aHeadersDictionary
+			            isHttp: isHttpBoolean
+			            modern: false.
+		server cancelToolWorkerForRequestId: reqId scope: scopeKey ].
 	^ self
 ]
 

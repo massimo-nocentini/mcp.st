@@ -11,7 +11,9 @@ Class {
 		'lineSemaphore',
 		'pendingBuffer',
 		'mutex',
-		'timeoutMilliseconds'
+		'ioMutex',
+		'timeoutMilliseconds',
+		'connectionGeneration'
 	],
 	#category : 'MCP-Transport-Stdio',
 	#package : 'MCP-Transport-Stdio'
@@ -36,35 +38,55 @@ MCPLibUVPipeTransport class >> pipePath: aPathString [
 { #category : 'lifecycle' }
 MCPLibUVPipeTransport >> close [
 
-	| loopClass |
-	handleId ifNil: [ ^ self ].
+	| oldHandle loopClass |
+	oldHandle := nil.
+	mutex critical: [
+		oldHandle := handleId.
+		handleId ifNotNil: [
+			connectionGeneration := (connectionGeneration ifNil: [ 0 ]) + 1 ].
+		handleId := nil.
+		pendingBuffer := #[  ].
+		lineQueue removeAll.
+		lineSemaphore := Semaphore new ].
+	oldHandle ifNil: [ ^ self ].
 	loopClass := Smalltalk globals at: #LibUVLoop ifAbsent: [ nil ].
 	loopClass ifNotNil: [
-		[ loopClass default closeHandle: handleId ] on: Error do: [ ] ].
-	handleId := nil
+		[ loopClass default closeHandle: oldHandle ] on: Error do: [ ] ]
+]
+
+{ #category : 'testing' }
+MCPLibUVPipeTransport >> connectionGeneration [
+
+	^ connectionGeneration ifNil: [ connectionGeneration := 0 ]
 ]
 
 { #category : 'private' }
 MCPLibUVPipeTransport >> ensureConnected [
 
-	| loopClass connectedSema |
+	| loopClass connectedSema timedOut completedNormally |
 	handleId ifNotNil: [ ^ self ].
 	loopClass := Smalltalk globals at: #LibUVLoop ifAbsent: [
 		             MCPError signalInternalError: 'LibUVLoop (libuv.st) is not loaded.' ].
 	connectedSema := Semaphore new.
-	handleId := loopClass default
-		            pipeConnect: pipePath
-		            onEvent: [ :ev |
-			            | kind status payload |
-			            kind := ev second.
-			            status := ev third.
-			            payload := ev fifth.
-			            kind = 10 ifTrue: [ connectedSema signal ]. "UVP_EV_PIPE_CONNECT"
-			            (kind = 3 and: [ status > 0 and: [ payload notNil ] ]) ifTrue: [
-				            self handleIncomingBytes: payload ] ].
-	(connectedSema waitTimeoutMilliseconds: timeoutMilliseconds) ifTrue: [
-		self close.
-		MCPError signalInternalError: 'Timed out connecting LibUV pipe: ' , pipePath ]
+	completedNormally := false.
+	[
+		handleId := loopClass default
+			            pipeConnect: pipePath
+			            onEvent: [ :ev |
+				            | kind status payload |
+				            kind := ev second.
+				            status := ev third.
+				            payload := ev fifth.
+				            kind = 10 ifTrue: [ connectedSema signal ]. "UVP_EV_PIPE_CONNECT"
+				            (kind = 3 and: [ status > 0 and: [ payload notNil ] ]) ifTrue: [
+					            self handleIncomingBytes: payload ] ].
+		timedOut := connectedSema waitTimeoutMilliseconds: timeoutMilliseconds.
+		timedOut ifTrue: [
+			self close.
+			MCPError signalInternalError: 'Timed out connecting LibUV pipe: ' , pipePath ].
+		completedNormally := true ]
+		ifCurtailed: [
+			completedNormally ifFalse: [ [ self close ] on: Error do: [ ] ] ]
 ]
 
 { #category : 'private' }
@@ -72,6 +94,7 @@ MCPLibUVPipeTransport >> handleIncomingBytes: aByteArray [
 
 	mutex critical: [
 		| lfIndex |
+		handleId ifNil: [ ^ self ].
 		pendingBuffer := pendingBuffer , aByteArray.
 		[ (lfIndex := pendingBuffer indexOf: 10) > 0 ] whileTrue: [
 			| lineBytes lineStr |
@@ -97,7 +120,15 @@ MCPLibUVPipeTransport >> initialize [
 	lineSemaphore := Semaphore new.
 	pendingBuffer := #[  ].
 	mutex := Semaphore forMutualExclusion.
-	timeoutMilliseconds := 10000
+	ioMutex := Semaphore forMutualExclusion.
+	timeoutMilliseconds := 65000.
+	connectionGeneration := 0
+]
+
+{ #category : 'testing' }
+MCPLibUVPipeTransport >> isConnected [
+
+	^ handleId notNil
 ]
 
 { #category : 'accessing' }
@@ -117,9 +148,17 @@ MCPLibUVPipeTransport >> sendDictionary: aPayloadDictionary headers: aHeadersDic
 
 	| expectedId |
 	expectedId := aPayloadDictionary at: 'id' ifAbsent: [ nil ].
+	ioMutex ifNil: [ ioMutex := Semaphore forMutualExclusion ].
 	(aPayloadDictionary includesKey: 'id') ifFalse: [
-		self writeFrameDictionary: aPayloadDictionary.
-		^ nil ].
+		| completedNormally |
+		^ ioMutex critical: [
+			  completedNormally := false.
+			  [
+				  self writeFrameDictionary: aPayloadDictionary.
+				  completedNormally := true ]
+				  ifCurtailed: [
+					  completedNormally ifFalse: [ [ self close ] on: Error do: [ ] ] ].
+			  nil ] ].
 	^ self
 		  sendRequestDictionary: aPayloadDictionary
 		  expectedId: expectedId
@@ -155,34 +194,60 @@ MCPLibUVPipeTransport >> handleServerRequest: requestDict [
 { #category : 'sending' }
 MCPLibUVPipeTransport >> sendRequestDictionary: aPayloadDictionary expectedId: expectedId headers: aHeadersDictionary [
 
-	| deadline remainingMs line decoded |
-	self writeFrameDictionary: aPayloadDictionary.
-	deadline := Time millisecondClockValue + timeoutMilliseconds.
-	[
-		remainingMs := deadline - Time millisecondClockValue.
-		remainingMs <= 0 ifTrue: [
-			MCPError signalInternalError: 'Timed out awaiting response on LibUV pipe ' , pipePath ].
-		(lineSemaphore waitTimeoutMilliseconds: remainingMs) ifTrue: [
-			MCPError signalInternalError: 'Timed out awaiting response on LibUV pipe ' , pipePath ].
-		line := mutex critical: [
-			        lineQueue isEmpty
-				        ifTrue: [ nil ]
-				        ifFalse: [ lineQueue removeFirst ] ].
-		line ifNotNil: [
-			decoded := self jsonCodec decode: line.
-			decoded isDictionary ifTrue: [
-				(decoded includesKey: 'method')
-					ifTrue: [
-						(decoded includesKey: 'id')
-							ifTrue: [ self handleServerRequest: decoded ]
-							ifFalse: [ self handleServerNotification: decoded ] ]
-					ifFalse: [
-						(decoded includesKey: 'id') ifTrue: [
-							| respId |
-							respId := decoded at: 'id'.
-							(respId = expectedId or: [
-								 respId isNil and: [ decoded includesKey: 'error' ] ]) ifTrue: [
-								^ decoded ] ] ] ] ] ] repeat
+	| completedNormally responseDict deadline activeSema remainingMs line decoded |
+	ioMutex ifNil: [ ioMutex := Semaphore forMutualExclusion ].
+	^ ioMutex critical: [
+		  completedNormally := false.
+		  responseDict := nil.
+		  [
+			  self writeFrameDictionary: aPayloadDictionary.
+			  deadline := Time millisecondClockValue + timeoutMilliseconds.
+			  [ responseDict isNil ] whileTrue: [
+				  remainingMs := deadline - Time millisecondClockValue.
+				  remainingMs <= 0 ifTrue: [
+					  self close.
+					  MCPError signalInternalError:
+						  'Timed out awaiting response on LibUV pipe ' , pipePath ].
+				  activeSema := mutex critical: [ lineSemaphore ].
+				  (activeSema waitTimeoutMilliseconds: remainingMs) ifTrue: [
+					  self close.
+					  MCPError signalInternalError:
+						  'Timed out awaiting response on LibUV pipe ' , pipePath ].
+				  line := mutex critical: [
+					          lineQueue isEmpty
+						          ifTrue: [ nil ]
+						          ifFalse: [ lineQueue removeFirst ] ].
+				  line ifNotNil: [
+					  decoded := self jsonCodec decode: line.
+					  decoded isDictionary ifTrue: [
+						  (decoded includesKey: 'method')
+							  ifTrue: [
+								  (decoded includesKey: 'id')
+									  ifTrue: [ self handleServerRequest: decoded ]
+									  ifFalse: [ self handleServerNotification: decoded ] ]
+							  ifFalse: [
+								  (decoded includesKey: 'id') ifTrue: [
+									  | respId |
+									  respId := decoded at: 'id'.
+									  (respId = expectedId or: [
+										   respId isNil and: [ decoded includesKey: 'error' ] ]) ifTrue: [
+										  responseDict := decoded ] ] ] ] ] ].
+			  completedNormally := true ]
+			  ifCurtailed: [
+				  completedNormally ifFalse: [ [ self close ] on: Error do: [ ] ] ].
+		  responseDict ]
+]
+
+{ #category : 'accessing' }
+MCPLibUVPipeTransport >> timeoutMilliseconds [
+
+	^ timeoutMilliseconds
+]
+
+{ #category : 'accessing' }
+MCPLibUVPipeTransport >> timeoutMilliseconds: anInteger [
+
+	timeoutMilliseconds := anInteger
 ]
 
 { #category : 'private' }

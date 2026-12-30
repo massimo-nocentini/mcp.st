@@ -30,6 +30,8 @@ Class {
 		'maxTrafficLogEntries',
 		'backgroundErrors',
 		'mutex',
+		'activeWorkersMutex',
+		'activeWorkers',
 		'jsonCodec',
 		'legacyProtocol',
 		'modernProtocol'
@@ -46,6 +48,15 @@ MCPServer class >> rankForProfile: aProfileSymbol [
 	aProfileSymbol == #development ifTrue: [ ^ 2 ].
 	aProfileSymbol == #full ifTrue: [ ^ 3 ].
 	MCPError signalInvalidParams: 'Unknown capability profile: ' , aProfileSymbol printString
+]
+
+{ #category : 'private' }
+MCPServer >> activeWorkersDo: aOneArgBlock [
+
+	activeWorkersMutex ifNil: [ activeWorkersMutex := Mutex new ].
+	^ activeWorkersMutex critical: [
+		  activeWorkers ifNil: [ activeWorkers := IdentitySet new ].
+		  aOneArgBlock value: activeWorkers ]
 ]
 
 { #category : 'registration' }
@@ -211,6 +222,16 @@ MCPServer >> buildResourcesReadResultFor: paramsDict modern: isModern [
 { #category : 'protocol - results' }
 MCPServer >> buildToolsCallResultFor: paramsDict modern: isModern [
 
+	^ self
+		  buildToolsCallResultFor: paramsDict
+		  modern: isModern
+		  requestId: nil
+		  scope: nil
+]
+
+{ #category : 'protocol - results' }
+MCPServer >> buildToolsCallResultFor: paramsDict modern: isModern requestId: requestIdOrNil scope: scopeOrNil [
+
 	| name args tool outcome dict |
 	name := paramsDict at: 'name' ifAbsent: [
 		        MCPError signalInvalidParams: 'tools/call requires params.name.' ].
@@ -224,7 +245,11 @@ MCPServer >> buildToolsCallResultFor: paramsDict modern: isModern [
 			'Tool ''' , name asString , ''' is unknown or not enabled under profile #'
 			, capabilityProfile asString , '.' ].
 	self validateToolArguments: args againstSchema: tool inputSchema.
-	outcome := self executeToolSafely: tool arguments: args.
+	outcome := self
+		           executeToolSafely: tool
+		           arguments: args
+		           requestId: requestIdOrNil
+		           scope: scopeOrNil.
 	dict := OrderedDictionary new.
 	isModern ifTrue: [ dict at: 'resultType' put: 'complete' ].
 	outcome keysAndValuesDo: [ :k :v | dict at: k put: v ].
@@ -252,6 +277,82 @@ MCPServer >> cacheScope [
 	^ self requiresAuthentication
 		  ifTrue: [ 'private' ]
 		  ifFalse: [ 'public' ]
+]
+
+{ #category : 'execution' }
+MCPServer >> cancelActiveToolWorkers [
+
+	| snapshot |
+	snapshot := self activeWorkersDo: [ :set |
+		            | current |
+		            current := set asArray.
+		            set removeAll.
+		            current ].
+	snapshot do: [ :entry |
+		| proc doneSem |
+		proc := entry isDictionary
+			        ifTrue: [ entry at: #process ]
+			        ifFalse: [ entry ].
+		doneSem := entry isDictionary
+			           ifTrue: [ entry at: #doneSemaphore ifAbsent: [ nil ] ]
+			           ifFalse: [ nil ].
+		[
+			proc == Processor activeProcess ifFalse: [ proc terminate ] ]
+			on: Error
+			do: [ ].
+		doneSem ifNotNil: [ [ doneSem signal ] on: Error do: [ ] ] ].
+	^ snapshot size
+]
+
+{ #category : 'execution' }
+MCPServer >> cancelToolWorkerForRequestId: aRequestId scope: aScopeKey [
+
+	| singleMatch proc doneSem |
+	(aRequestId isNil or: [ aScopeKey isNil ]) ifTrue: [ ^ false ].
+	singleMatch := self activeWorkersDo: [ :set |
+		               | found |
+		               found := (set select: [ :entry |
+			                         entry isDictionary and: [
+				                         (entry at: #scope) = aScopeKey and: [
+					                         (entry at: #requestId) = aRequestId ] ] ]) asArray.
+		               found size = 1
+			               ifTrue: [
+				               set remove: found first ifAbsent: [ ].
+				               found first ]
+			               ifFalse: [ nil ] ].
+	singleMatch ifNil: [ ^ false ].
+	proc := singleMatch at: #process.
+	doneSem := singleMatch at: #doneSemaphore ifAbsent: [ nil ].
+	[
+		proc == Processor activeProcess ifFalse: [ proc terminate ] ]
+		on: Error
+		do: [ ].
+	doneSem ifNotNil: [ [ doneSem signal ] on: Error do: [ ] ].
+	^ true
+]
+
+{ #category : 'execution' }
+MCPServer >> cancelToolWorkersForScope: aScopeKey [
+
+	| matching |
+	aScopeKey ifNil: [ ^ 0 ].
+	matching := self activeWorkersDo: [ :set |
+		            | found |
+		            found := (set select: [ :entry |
+			                      entry isDictionary and: [
+				                      (entry at: #scope) = aScopeKey ] ]) asArray.
+		            found do: [ :entry | set remove: entry ifAbsent: [ ] ].
+		            found ].
+	matching do: [ :entry |
+		| proc doneSem |
+		proc := entry at: #process.
+		doneSem := entry at: #doneSemaphore ifAbsent: [ nil ].
+		[
+			proc == Processor activeProcess ifFalse: [ proc terminate ] ]
+			on: Error
+			do: [ ].
+		doneSem ifNotNil: [ [ doneSem signal ] on: Error do: [ ] ] ].
+	^ matching size
 ]
 
 { #category : 'accessing' }
@@ -353,7 +454,9 @@ MCPServer >> executeMetadataBlockSafely: aZeroArgBlock label: aLabelString moder
 				          ensure: [ done signal ] ]
 			          forkAt: Processor userSchedulingPriority
 			          named: 'MCP Handler Worker: ' , aLabelString ].
-	timedOut := done waitTimeoutMilliseconds: 30000.
+	[ timedOut := done waitTimeoutMilliseconds: 30000 ]
+		ifCurtailed: [
+			completed ifFalse: [ [ worker terminate ] on: Error do: [ ] ] ].
 	timedOut ifTrue: [
 		worker terminate.
 		MCPError signalInternalError: aLabelString , ' timed out after 30000 ms.' ].
@@ -379,15 +482,10 @@ MCPServer >> executeMetadataBlockSafely: aZeroArgBlock label: aLabelString moder
 { #category : 'execution' }
 MCPServer >> executeOnUIThread: aTool arguments: argsDict [
 
-	| isHeadless uiProc done resultBox errorBox completed timedOut |
-	isHeadless := [
-		              (Smalltalk respondsTo: #isInteractive)
-			              ifTrue: [ Smalltalk isInteractive not ]
-			              ifFalse: [ Smalltalk isHeadless ] ]
-		              on: Error
-		              do: [ false ].
+	| uiProc done resultBox errorBox completed cancelled timedOut |
 	uiProc := [ UIManager default uiProcess ] on: Error do: [ nil ].
-	(isHeadless or: [ uiProc isNil or: [ Processor activeProcess == uiProc ] ]) ifTrue: [
+	(uiProc isNil or: [
+		 uiProc isTerminated or: [ Processor activeProcess == uiProc ] ]) ifTrue: [
 		| directOutcome |
 		(MCPToolExecutionEnvironment on: self) beActiveDuring: [
 			directOutcome := [
@@ -401,20 +499,24 @@ MCPServer >> executeOnUIThread: aTool arguments: argsDict [
 	resultBox := Array new: 1.
 	errorBox := Array new: 1.
 	completed := false.
+	cancelled := false.
 	UIManager default defer: [
-		(MCPToolExecutionEnvironment on: self) beActiveDuring: [
-			[
+		cancelled ifFalse: [
+			(MCPToolExecutionEnvironment on: self) beActiveDuring: [
 				[
 					[
-						resultBox at: 1 put: (aTool handlerBlock cull: argsDict cull: self).
-						completed := true ]
-						on: Warning
-						do: [ :w | w resume ] ]
-					on: Error , Halt
-					do: [ :ex | errorBox at: 1 put: ex ] ]
-				ensure: [ done signal ] ] ].
-	timedOut := done waitTimeoutMilliseconds: aTool timeoutMilliseconds.
+						[
+							resultBox at: 1 put: (aTool handlerBlock cull: argsDict cull: self).
+							completed := true ]
+							on: Warning
+							do: [ :w | w resume ] ]
+						on: Error , Halt
+						do: [ :ex | errorBox at: 1 put: ex ] ]
+					ensure: [ done signal ] ] ] ].
+	[ timedOut := done waitTimeoutMilliseconds: aTool timeoutMilliseconds ]
+		ifCurtailed: [ cancelled := true ].
 	timedOut ifTrue: [
+		cancelled := true.
 		^ self toolFailureOutcomeMessage:
 			  'UI-thread tool ''' , aTool name , ''' timed out after '
 			  , aTool timeoutMilliseconds printString , ' ms.' ].
@@ -428,13 +530,24 @@ MCPServer >> executeOnUIThread: aTool arguments: argsDict [
 { #category : 'execution' }
 MCPServer >> executeToolSafely: aTool arguments: argsDict [
 
-	| done resultBox errorBox completed worker timedOut |
+	^ self
+		  executeToolSafely: aTool
+		  arguments: argsDict
+		  requestId: nil
+		  scope: nil
+]
+
+{ #category : 'execution' }
+MCPServer >> executeToolSafely: aTool arguments: argsDict requestId: requestIdOrNil scope: scopeOrNil [
+
+	| done resultBox errorBox completed worker workerEntry timedOut |
 	aTool requiresUIThread ifTrue: [
 		^ self executeOnUIThread: aTool arguments: argsDict ].
 	done := Semaphore new.
 	resultBox := Array new: 1.
 	errorBox := Array new: 1.
 	completed := false.
+	workerEntry := nil.
 	(MCPToolExecutionEnvironment on: self) beActiveDuring: [
 		worker := [
 			          [
@@ -446,12 +559,28 @@ MCPServer >> executeToolSafely: aTool arguments: argsDict [
 						          do: [ :w | w resume ] ]
 					          on: Error , Halt
 					          do: [ :ex | errorBox at: 1 put: ex ] ]
-				          ensure: [ done signal ] ]
-			          forkAt: Processor userSchedulingPriority
-			          named: 'MCP Tool Worker: ' , aTool name ].
-	timedOut := done waitTimeoutMilliseconds: aTool timeoutMilliseconds.
+				          ensure: [
+					          self activeWorkersDo: [ :set | set remove: workerEntry ifAbsent: [ ] ].
+					          done signal ] ] newProcess ].
+	worker
+		priority: Processor userSchedulingPriority;
+		name: 'MCP Tool Worker: ' , aTool name.
+	workerEntry := IdentityDictionary new
+		               at: #process put: worker;
+		               at: #requestId put: requestIdOrNil;
+		               at: #scope put: scopeOrNil;
+		               at: #doneSemaphore put: done;
+		               yourself.
+	self activeWorkersDo: [ :set | set add: workerEntry ].
+	[
+		worker resume.
+		timedOut := done waitTimeoutMilliseconds: aTool timeoutMilliseconds ]
+		ifCurtailed: [
+			self activeWorkersDo: [ :set | set remove: workerEntry ifAbsent: [ ] ].
+			completed ifFalse: [ [ worker terminate ] on: Error do: [ ] ] ].
 	timedOut ifTrue: [
-		worker terminate.
+		self activeWorkersDo: [ :set | set remove: workerEntry ifAbsent: [ ] ].
+		[ worker terminate ] on: Error do: [ ].
 		^ self toolFailureOutcomeMessage:
 			  'Tool ''' , aTool name , ''' timed out after '
 			  , aTool timeoutMilliseconds printString , ' ms.' ].
@@ -710,6 +839,8 @@ MCPServer >> initialize [
 	maxTrafficLogEntries := 200.
 	backgroundErrors := OrderedCollection new.
 	mutex := Semaphore forMutualExclusion.
+	activeWorkersMutex := Mutex new.
+	activeWorkers := IdentitySet new.
 	legacyProtocol := MCPLegacySessionProtocol on: self.
 	modernProtocol := MCPStateless2026Protocol on: self
 ]
@@ -977,6 +1108,22 @@ MCPServer >> requireKnownLegacySessions: aBoolean [
 	requireKnownLegacySessions := aBoolean == true
 ]
 
+{ #category : 'headers' }
+MCPServer >> resolveClientScopeFromHeaders: aHeadersDictionary isHttp: isHttpBoolean modern: isModernBoolean [
+
+	| sid clientScope authHdr |
+	isModernBoolean ifFalse: [
+		sid := self headerNamed: 'Mcp-Session-Id' in: aHeadersDictionary.
+		(sid notNil and: [ sid notEmpty ]) ifTrue: [ ^ 'session:' , sid ] ].
+	clientScope := self headerNamed: 'X-Mcp-Client-Scope' in: aHeadersDictionary.
+	(clientScope notNil and: [ clientScope notEmpty ]) ifTrue: [
+		^ 'scope:' , clientScope ].
+	authHdr := self headerNamed: 'Authorization' in: aHeadersDictionary.
+	(authHdr notNil and: [ authHdr notEmpty ]) ifTrue: [ ^ 'auth:' , authHdr ].
+	isHttpBoolean ifFalse: [ ^ 'stdio' ].
+	^ nil
+]
+
 { #category : 'security' }
 MCPServer >> requiresAuthentication [
 
@@ -1116,11 +1263,14 @@ MCPServer >> validateToolArguments: argsDict againstSchema: schemaDict [
 	addProps := schemaDict at: 'additionalProperties' ifAbsent: [ true ].
 	argsDict keysAndValuesDo: [ :k :val |
 		| propSchema expectedType |
-		propSchema := props at: k asString ifAbsent: [ nil ].
+		propSchema := props isDictionary
+			              ifTrue: [ props at: k asString ifAbsent: [ nil ] ]
+			              ifFalse: [ nil ].
 		propSchema
 			ifNil: [
-				addProps == false ifTrue: [
-					MCPError signalInvalidParams: 'Unexpected tool argument: ' , k asString ] ]
+				(addProps == false and: [ props isDictionary ]) ifTrue: [
+					MCPError signalInvalidParams:
+						'Unexpected argument ''' , k asString , ''' for tool.' ] ]
 			ifNotNil: [
 				expectedType := (propSchema at: 'type' ifAbsent: [ nil ]) ifNotNil: [ :t |
 					                t isString ifTrue: [ t asLowercase ] ifFalse: [ nil ] ].
@@ -1131,7 +1281,12 @@ MCPServer >> validateToolArguments: argsDict againstSchema: schemaDict [
 				(expectedType = 'number' and: [ val isNumber not ]) ifTrue: [
 					MCPError signalInvalidParams: 'Argument ''' , k asString , ''' must be a Number.' ].
 				(expectedType = 'boolean' and: [ (val == true or: [ val == false ]) not ]) ifTrue: [
-					MCPError signalInvalidParams: 'Argument ''' , k asString , ''' must be a Boolean.' ] ] ]
+					MCPError signalInvalidParams: 'Argument ''' , k asString , ''' must be a Boolean.' ].
+				(propSchema at: 'enum' ifAbsent: [ nil ]) ifNotNil: [ :enumValues |
+					(enumValues isCollection and: [ (enumValues includes: val) not ]) ifTrue: [
+						MCPError signalInvalidParams:
+							'Argument ''' , k asString , ''' must be one of '
+							, enumValues asArray printString , '.' ] ] ] ]
 ]
 
 { #category : 'security' }

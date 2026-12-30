@@ -96,7 +96,7 @@ MCPJsonAndWireTest >> testStrictJsonCodecRejectsStonObjectsAndTrailingGarbageInB
 { #category : 'tests' }
 MCPJsonAndWireTest >> testUriTemplateMatchingAndGeminiToolDeclarationBridge [
 
-	| tpl match tool decl |
+	| tpl match tool decl jsonSchemaDecl |
 	tpl := MCPResourceTemplate
 		       uriTemplate: 'pharo://class/{name}'
 		       name: 'Class'
@@ -114,5 +114,11 @@ MCPJsonAndWireTest >> testUriTemplateMatchingAndGeminiToolDeclarationBridge [
 		        handler: [ :args | args at: 'msg' ].
 	decl := tool asGeminiFunctionDeclaration.
 	self assert: (decl at: 'name') equals: 'echo'.
-	self assert: ((decl at: 'parameters') at: 'type') equals: 'object'
+	self assert: ((decl at: 'parameters') at: 'type') equals: 'object'.
+
+	jsonSchemaDecl := tool asGeminiJsonSchemaFunctionDeclaration.
+	self assert: (jsonSchemaDecl at: 'name') equals: 'echo'.
+	self assert: (jsonSchemaDecl at: 'description') equals: 'Echo input'.
+	self deny: (jsonSchemaDecl includesKey: 'parameters').
+	self assert: ((jsonSchemaDecl at: 'parametersJsonSchema') at: 'type') equals: 'object'
 ]

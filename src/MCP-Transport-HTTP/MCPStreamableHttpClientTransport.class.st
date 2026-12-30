@@ -12,7 +12,9 @@ Class {
 		'authToken',
 		'sessionId',
 		'timeoutSeconds',
-		'extraHeaders'
+		'extraHeaders',
+		'connectionGeneration',
+		'clientScopeId'
 	],
 	#category : 'MCP-Transport-HTTP',
 	#package : 'MCP-Transport-HTTP'
@@ -47,6 +49,26 @@ MCPStreamableHttpClientTransport >> authToken: aTokenStringOrNil [
 	authToken := aTokenStringOrNil
 ]
 
+{ #category : 'accessing' }
+MCPStreamableHttpClientTransport >> clientScopeId [
+
+	^ clientScopeId ifNil: [ clientScopeId := UUID new asString ]
+]
+
+{ #category : 'lifecycle' }
+MCPStreamableHttpClientTransport >> close [
+
+	sessionId ifNotNil: [
+		connectionGeneration := (connectionGeneration ifNil: [ 0 ]) + 1 ].
+	sessionId := nil
+]
+
+{ #category : 'testing' }
+MCPStreamableHttpClientTransport >> connectionGeneration [
+
+	^ connectionGeneration ifNil: [ connectionGeneration := 0 ]
+]
+
 { #category : 'private' }
 MCPStreamableHttpClientTransport >> buildRequestHeadersMerging: aHeadersDictionary [
 
@@ -58,6 +80,8 @@ MCPStreamableHttpClientTransport >> buildRequestHeadersMerging: aHeadersDictiona
 	aHeadersDictionary ifNotNil: [
 		aHeadersDictionary keysAndValuesDo: [ :k :v |
 			merged at: k asString put: v asString ] ].
+	(merged keys anySatisfy: [ :k | k asString asLowercase = 'x-mcp-client-scope' ])
+		ifFalse: [ merged at: 'X-Mcp-Client-Scope' put: self clientScopeId ].
 	(sessionId notNil and: [ (merged includesKey: 'Mcp-Session-Id') not ]) ifTrue: [
 		merged at: 'Mcp-Session-Id' put: sessionId ].
 	(authToken notNil and: [ (merged includesKey: 'Authorization') not ]) ifTrue: [
@@ -138,8 +162,10 @@ MCPStreamableHttpClientTransport >> headerAt: aKey put: aValue [
 MCPStreamableHttpClientTransport >> initialize [
 
 	super initialize.
-	timeoutSeconds := 30.
-	extraHeaders := OrderedDictionary new
+	timeoutSeconds := 65.
+	extraHeaders := OrderedDictionary new.
+	connectionGeneration := 0.
+	clientScopeId := UUID new asString
 ]
 
 { #category : 'private' }

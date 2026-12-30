@@ -18,7 +18,8 @@ Class {
 		'serverInfo',
 		'serverCapabilities',
 		'supportedServerVersions',
-		'connected'
+		'connected',
+		'connectedGeneration'
 	],
 	#category : 'MCP-Client',
 	#package : 'MCP-Client'
@@ -187,6 +188,7 @@ MCPClient >> connect [
 				                           ifAbsent: [ resp at: 'protocolVersions' ifAbsent: [ #(  ) ] ].
 			serverCapabilities := resp at: 'capabilities' ifAbsent: [ OrderedDictionary new ].
 			connected := true.
+			connectedGeneration := transport ifNotNil: [ transport connectionGeneration ].
 			^ resp ]
 		ifFalse: [
 			| initParams |
@@ -208,6 +210,7 @@ MCPClient >> connect [
 			serverCapabilities := resp at: 'capabilities' ifAbsent: [ OrderedDictionary new ].
 			self notifyMethod: 'notifications/initialized' params: nil.
 			connected := true.
+			connectedGeneration := transport ifNotNil: [ transport connectionGeneration ].
 			^ resp ]
 ]
 
@@ -315,6 +318,14 @@ MCPClient >> readResource: aUriString [
 MCPClient >> requestMethod: aMethodString params: aParamsDictionary nameHeader: nameOrNil [
 
 	| reqId preparedParams payload headers decoded msg err |
+	(connected == true and: [
+		 self isModernStateless not and: [
+			 aMethodString ~= 'initialize' and: [
+				 connectedGeneration notNil and: [
+					 transport notNil and: [
+						 transport connectionGeneration ~= connectedGeneration ] ] ] ] ]) ifTrue: [
+		connectedGeneration := nil.
+		self connect ].
 	reqId := self allocateRequestId.
 	preparedParams := self attachProtocolMetaTo: aParamsDictionary.
 	payload := MCPJsonRpcMessage

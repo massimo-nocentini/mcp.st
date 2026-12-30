@@ -64,7 +64,19 @@ MCPStateless2026Protocol class >> supportedModernVersions [
 MCPStateless2026Protocol >> dispatchMessage: anMCPJsonRpcMessage headers: aHeadersDictionary responseHeaders: responseHeaders isHttp: isHttpBoolean [
 
 	| metaVersion clientCaps method params |
-	anMCPJsonRpcMessage isNotification ifTrue: [ ^ nil ].
+	anMCPJsonRpcMessage isNotification ifTrue: [
+		anMCPJsonRpcMessage method = 'notifications/cancelled' ifTrue: [
+			| rawParams reqId scopeKey |
+			rawParams := anMCPJsonRpcMessage params.
+			reqId := rawParams isDictionary
+				         ifTrue: [ rawParams at: 'requestId' ifAbsent: [ nil ] ]
+				         ifFalse: [ nil ].
+			scopeKey := server
+				            resolveClientScopeFromHeaders: aHeadersDictionary
+				            isHttp: isHttpBoolean
+				            modern: true.
+			server cancelToolWorkerForRequestId: reqId scope: scopeKey ].
+		^ nil ].
 	anMCPJsonRpcMessage isResponse ifTrue: [ ^ nil ].
 	anMCPJsonRpcMessage isRequest ifFalse: [
 		MCPError signalInvalidRequest: 'Server expected a JSON-RPC request.' ].
@@ -92,7 +104,17 @@ MCPStateless2026Protocol >> dispatchMessage: anMCPJsonRpcMessage headers: aHeade
 	self validateServerFeatureForMethod: method.
 	method = 'server/discover' ifTrue: [ ^ self handleServerDiscover ].
 	method = 'tools/list' ifTrue: [ ^ server buildToolsListResultModern: true ].
-	method = 'tools/call' ifTrue: [ ^ server buildToolsCallResultFor: params modern: true ].
+	method = 'tools/call' ifTrue: [
+		| scopeKey |
+		scopeKey := server
+			            resolveClientScopeFromHeaders: aHeadersDictionary
+			            isHttp: isHttpBoolean
+			            modern: true.
+		^ server
+			  buildToolsCallResultFor: params
+			  modern: true
+			  requestId: anMCPJsonRpcMessage id
+			  scope: scopeKey ].
 	method = 'resources/list' ifTrue: [ ^ server buildResourcesListResultModern: true ].
 	method = 'resources/templates/list' ifTrue: [
 		^ server buildResourceTemplatesListResultModern: true ].

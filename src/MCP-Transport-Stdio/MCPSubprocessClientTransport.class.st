@@ -13,7 +13,9 @@ Class {
 		'stdinWriteWorker',
 		'stdoutReader',
 		'timeoutMilliseconds',
-		'ioMutex'
+		'ioMutex',
+		'writeInFlight',
+		'connectionGeneration'
 	],
 	#category : 'MCP-Transport-Stdio',
 	#package : 'MCP-Transport-Stdio'
@@ -66,8 +68,12 @@ MCPSubprocessClientTransport >> childPid [
 { #category : 'lifecycle' }
 MCPSubprocessClientTransport >> close [
 
-	| posix statusBuf reaped workerToRelease |
+	| posix statusBuf reaped workerToRelease hadOpenResources |
 	posix := MCPPosixSyncLibrary uniqueInstance.
+	hadOpenResources := (stdinWriteFd notNil and: [ stdinWriteFd >= 0 ])
+		                    or: [ stdoutReader notNil or: [ childPid notNil and: [ childPid > 0 ] ] ].
+	hadOpenResources ifTrue: [
+		connectionGeneration := (connectionGeneration ifNil: [ 0 ]) + 1 ].
 	(stdinWriteFd notNil and: [ stdinWriteFd >= 0 ]) ifTrue: [
 		[ posix cClose: stdinWriteFd ] on: Error do: [ ].
 		stdinWriteFd := -1 ].
@@ -95,6 +101,12 @@ MCPSubprocessClientTransport >> close [
 			ensure: [ statusBuf free ] ].
 	workerToRelease ifNotNil: [
 		[ workerToRelease release ] on: Error do: [ ] ]
+]
+
+{ #category : 'testing' }
+MCPSubprocessClientTransport >> connectionGeneration [
+
+	^ connectionGeneration ifNil: [ connectionGeneration := 0 ]
 ]
 
 { #category : 'private' }
@@ -216,8 +228,16 @@ MCPSubprocessClientTransport >> initialize [
 	arguments := #(  ).
 	environmentOverrides := OrderedDictionary new.
 	stdinWriteFd := -1.
-	timeoutMilliseconds := 30000.
-	ioMutex := Semaphore forMutualExclusion
+	timeoutMilliseconds := 65000.
+	ioMutex := Semaphore forMutualExclusion.
+	writeInFlight := false.
+	connectionGeneration := 0
+]
+
+{ #category : 'testing' }
+MCPSubprocessClientTransport >> isRunning [
+
+	^ childPid notNil and: [ childPid > 0 ]
 ]
 
 { #category : 'private' }
@@ -298,21 +318,37 @@ MCPSubprocessClientTransport >> readNextFrameDictionaryWithDeadline: deadlineMs 
 	lineStr := [ lineBytes utf8Decoded trimBoth ]
 		           on: Error
 		           do: [ :e |
+			           self close.
 			           MCPError signalParseError:
 				           'Subprocess emitted invalid UTF-8 on stdout: ' , e class name ].
 	lineStr isEmpty ifTrue: [ ^ nil ].
-	^ self jsonCodec decode: lineStr
+	^ [ self jsonCodec decode: lineStr ]
+		  on: Error
+		  do: [ :decodeErr |
+			  self close.
+			  decodeErr pass ]
 ]
 
 { #category : 'sending' }
 MCPSubprocessClientTransport >> sendDictionary: aPayloadDictionary headers: aHeadersDictionary [
 
 	(aPayloadDictionary includesKey: 'id') ifFalse: [
-		| rawJson |
+		| rawJson completedNormally |
 		rawJson := self jsonCodec encode: aPayloadDictionary.
 		^ ioMutex critical: [
-			  self ensureSpawned.
-			  self writeFrameBytes: (rawJson , String lf) utf8Encoded.
+			  completedNormally := false.
+			  [
+				  self ensureSpawned.
+				  self writeFrameBytes: (rawJson , String lf) utf8Encoded.
+				  completedNormally := true ]
+				  ifCurtailed: [
+					  completedNormally ifFalse: [
+						  [
+							  writeInFlight == true
+								  ifTrue: [ self closeWithoutReleasingWriteWorker ]
+								  ifFalse: [ self close ] ]
+							  on: Error
+							  do: [ ] ] ].
 			  nil ] ].
 	^ self
 		  sendRequestDictionary: aPayloadDictionary
@@ -332,27 +368,40 @@ MCPSubprocessClientTransport >> sendJson: aJsonString headers: aHeadersDictionar
 { #category : 'sending' }
 MCPSubprocessClientTransport >> sendRequestDictionary: aPayloadDictionary expectedId: expectedId headers: aHeadersDictionary [
 
-	| rawJson deadline frame |
+	| rawJson completedNormally responseFrame deadline frame |
 	rawJson := self jsonCodec encode: aPayloadDictionary.
 	^ ioMutex critical: [
-		  self ensureSpawned.
-		  self writeFrameBytes: (rawJson , String lf) utf8Encoded.
-		  deadline := Time millisecondClockValue + timeoutMilliseconds.
+		  completedNormally := false.
+		  responseFrame := nil.
 		  [
-			  frame := self readNextFrameDictionaryWithDeadline: deadline.
-			  frame isDictionary ifTrue: [
-				  (frame includesKey: 'method')
-					  ifTrue: [
-						  (frame includesKey: 'id')
-							  ifTrue: [ self handleServerRequest: frame ]
-							  ifFalse: [ self handleServerNotification: frame ] ]
-					  ifFalse: [
-						  (frame includesKey: 'id') ifTrue: [
-							  | respId |
-							  respId := frame at: 'id'.
-							  (respId = expectedId or: [
-								   respId isNil and: [ frame includesKey: 'error' ] ]) ifTrue: [
-								  ^ frame ] ] ] ] ] repeat ]
+			  self ensureSpawned.
+			  self writeFrameBytes: (rawJson , String lf) utf8Encoded.
+			  deadline := Time millisecondClockValue + timeoutMilliseconds.
+			  [ responseFrame isNil ] whileTrue: [
+				  frame := self readNextFrameDictionaryWithDeadline: deadline.
+				  frame isDictionary ifTrue: [
+					  (frame includesKey: 'method')
+						  ifTrue: [
+							  (frame includesKey: 'id')
+								  ifTrue: [ self handleServerRequest: frame ]
+								  ifFalse: [ self handleServerNotification: frame ] ]
+						  ifFalse: [
+							  (frame includesKey: 'id') ifTrue: [
+								  | respId |
+								  respId := frame at: 'id'.
+								  (respId = expectedId or: [
+									   respId isNil and: [ frame includesKey: 'error' ] ]) ifTrue: [
+									  responseFrame := frame ] ] ] ] ].
+			  completedNormally := true ]
+			  ifCurtailed: [
+				  completedNormally ifFalse: [
+					  [
+						  writeInFlight == true
+							  ifTrue: [ self closeWithoutReleasingWriteWorker ]
+							  ifFalse: [ self close ] ]
+						  on: Error
+						  do: [ ] ] ].
+		  responseFrame ]
 ]
 
 { #category : 'accessing' }
@@ -376,11 +425,13 @@ MCPSubprocessClientTransport >> writeFrameBytes: aByteArray [
 	(fd isNil or: [ fd < 0 or: [ worker isNil ] ]) ifTrue: [
 		self close.
 		MCPError signalInternalError: 'MCP subprocess stdin is closed.' ].
+	writeInFlight := true.
 	self
 		performWithTimeoutMs: timeoutMilliseconds
 		description: 'stdin write'
 		onCleanup: [
-			stdinWriteFd < 0 ifTrue: [
+			writeInFlight := false.
+			(stdinWriteFd < 0 or: [ stdinWriteWorker ~~ worker ]) ifTrue: [
 				stdinWriteWorker == worker ifTrue: [ stdinWriteWorker := nil ].
 				[ worker release ] on: Error do: [ ] ] ]
 		block: [

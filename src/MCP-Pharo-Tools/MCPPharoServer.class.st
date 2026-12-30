@@ -23,6 +23,43 @@ Class {
 }
 
 { #category : 'private - helpers' }
+MCPPharoServer class >> captureScreenshotFormForTarget: aTargetString [
+
+	| targetScope world sysWinClass candidate |
+	targetScope := (aTargetString ifNil: [ 'world' ]) asString.
+	(targetScope = 'world' or: [ targetScope = 'activeWindow' ]) ifFalse: [
+		MCPError signalInvalidParams:
+			'pharo_screenshot target must be ''world'' or ''activeWindow'', got: '
+			, targetScope ].
+	world := Smalltalk globals at: #World ifAbsent: [ nil ].
+	sysWinClass := Smalltalk globals at: #SystemWindow ifAbsent: [ nil ].
+	candidate := (targetScope = 'activeWindow' and: [
+		              world notNil and: [ world respondsTo: #submorphs ] ])
+		             ifTrue: [
+			             [
+				             world submorphs
+					             detect: [ :m |
+						             (sysWinClass notNil and: [ m isKindOf: sysWinClass ]) or: [
+							             m class name asString includesSubstring: 'Window' ] ]
+					             ifNone: [ world ] ]
+				             on: Error
+				             do: [ world ] ]
+		             ifFalse: [ world ].
+	(candidate notNil and: [
+		 (candidate respondsTo: #imageForm) and: [
+			 [ candidate extent > (0 @ 0) ] on: Error do: [ false ] ] ]) ifTrue: [
+		([ candidate imageForm ] on: Error do: [ nil ]) ifNotNil: [ :f | ^ f ] ].
+	(candidate ~~ world and: [
+		 world notNil and: [
+			 (world respondsTo: #imageForm) and: [
+				 [ world extent > (0 @ 0) ] on: Error do: [ false ] ] ] ]) ifTrue: [
+		([ world imageForm ] on: Error do: [ nil ]) ifNotNil: [ :f | ^ f ] ].
+	^ (Form extent: 64 @ 32 depth: 32)
+		  fillColor: Color darkGray;
+		  yourself
+]
+
+{ #category : 'private - helpers' }
 MCPPharoServer class >> compileErrorClasses [
 
 	| set |
@@ -105,11 +142,45 @@ MCPPharoServer class >> imageStatusDictionary [
 ]
 
 { #category : 'private - helpers' }
+MCPPharoServer class >> mutatingToolAnnotations [
+
+	^ OrderedDictionary new
+		  at: 'readOnlyHint' put: false;
+		  at: 'destructiveHint' put: true;
+		  at: 'idempotentHint' put: false;
+		  at: 'openWorldHint' put: false;
+		  yourself
+]
+
+{ #category : 'private - helpers' }
 MCPPharoServer class >> packageOrganizer [
 
 	Smalltalk globals at: #RPackageOrganizer ifPresent: [ :cls |
 		([ cls isDeprecated ] on: Error do: [ false ]) ifFalse: [ ^ cls default ] ].
 	^ (Smalltalk globals at: #PackageOrganizer) default
+]
+
+{ #category : 'private - helpers' }
+MCPPharoServer class >> readOnlyToolAnnotations [
+
+	^ OrderedDictionary new
+		  at: 'readOnlyHint' put: true;
+		  at: 'destructiveHint' put: false;
+		  at: 'idempotentHint' put: true;
+		  at: 'openWorldHint' put: false;
+		  yourself
+]
+
+{ #category : 'private - helpers' }
+MCPPharoServer class >> screenshotToolAnnotations [
+
+	^ OrderedDictionary new
+		  at: 'readOnlyHint' put: true;
+		  at: 'destructiveHint' put: false;
+		  at: 'idempotentHint' put: true;
+		  at: 'openWorldHint' put: false;
+		  at: 'privacySensitiveHint' put: true;
+		  yourself
 ]
 
 { #category : 'private - registration' }
@@ -184,6 +255,7 @@ MCPPharoServer class >> registerDevelopmentToolsOn: server [
 				  self runTestsWithArguments: args codec: server jsonCodec ])
 			 requiredProfile: #development;
 			 timeoutMilliseconds: 60000;
+			 annotations: self mutatingToolAnnotations;
 			 inputSchema: (self
 					  schemaProperties: {
 							  ('packageName' -> #( 'string' 'Exact Pharo package name to run' )).
@@ -228,6 +300,7 @@ MCPPharoServer class >> registerDevelopmentToolsOn: server [
 									  'Compilation failed: ' , err class name , ': '
 									  , (err messageText ifNil: [ '' ]) ] ] ])
 			 requiredProfile: #development;
+			 annotations: self mutatingToolAnnotations;
 			 inputSchema: (self
 					  schemaProperties: {
 							  ('className' -> #( 'string' 'Target class name' )).
@@ -325,6 +398,7 @@ MCPPharoServer class >> registerDevelopmentToolsOn: server [
 						   at: 'packageName' put: ([ installed package name asString ] on: Error do: [ '' ]);
 						   yourself) ])
 			 requiredProfile: #development;
+			 annotations: self mutatingToolAnnotations;
 			 inputSchema: (OrderedDictionary new
 					  at: 'type' put: 'object';
 					  at: 'properties'
@@ -363,27 +437,38 @@ MCPPharoServer class >> registerDevelopmentToolsOn: server [
 									    yourself);
 							   yourself);
 					  at: 'required' put: #( 'className' );
+					  at: 'additionalProperties' put: false;
 					  yourself);
 			 yourself).
 
 	server addTool: ((MCPTool
 			  named: 'pharo_screenshot'
-			  description: 'Capture the live Pharo Morphic World as a PNG image content block.'
+			  description: 'Capture the live Pharo Morphic World or active window as a PNG image content block.'
 			  handler: [ :args |
-				  | world form pngStream |
-				  world := Smalltalk globals at: #World ifAbsent: [ nil ].
-				  form := (world notNil and: [
-					           (world respondsTo: #imageForm) and: [ world extent > (0 @ 0) ] ])
-					          ifTrue: [ [ world imageForm ] on: Error do: [ Form extent: 64 @ 32 depth: 32 ] ]
-					          ifFalse: [
-						          (Form extent: 64 @ 32 depth: 32)
-							          fillColor: Color darkGray;
-							          yourself ].
+				  | form pngStream |
+				  form := self captureScreenshotFormForTarget:
+						          (args at: 'target' ifAbsent: [ 'world' ]).
 				  pngStream := WriteStream on: ByteArray new.
 				  PNGReadWriter putForm: form onStream: pngStream.
 				  MCPContent pngBytes: pngStream contents ])
 			 requiredProfile: #development;
 			 requiresUIThread: true;
+			 annotations: self screenshotToolAnnotations;
+			 inputSchema: (OrderedDictionary new
+					  at: 'type' put: 'object';
+					  at: 'properties'
+					  put: (OrderedDictionary new
+							   at: 'target'
+							   put: (OrderedDictionary new
+									    at: 'type' put: 'string';
+									    at: 'enum' put: #( 'world' 'activeWindow' );
+									    at: 'default' put: 'world';
+									    at: 'description'
+									    put: 'Screenshot scope: ''world'' (default full Morphic World) or ''activeWindow'' (top SystemWindow, falling back to World).';
+									    yourself);
+							   yourself);
+					  at: 'additionalProperties' put: false;
+					  yourself);
 			 yourself)
 ]
 
@@ -406,6 +491,7 @@ MCPPharoServer class >> registerFullToolsOn: server registry: objectRegistry [
 						   at: 'printString' put: ([ value printString ] on: Error do: [ '<unprintable>' ]);
 						   yourself) ])
 			 requiredProfile: #full;
+			 annotations: self mutatingToolAnnotations;
 			 inputSchema: (self
 					  schemaProperties: { ('expression' -> #( 'string' 'Smalltalk expression to evaluate' )) }
 					  required: #( 'expression' ));
@@ -446,6 +532,7 @@ MCPPharoServer class >> registerFullToolsOn: server registry: objectRegistry [
 						  indexed notEmpty ifTrue: [ dict at: 'indexedElements' put: indexed asArray ].
 						  server jsonCodec encode: dict ] ])
 			 requiredProfile: #full;
+			 annotations: self mutatingToolAnnotations;
 			 inputSchema: (self
 					  schemaProperties: {
 							  ('handle' -> #( 'string' 'Object handle returned by pharo_eval (e.g. obj_1)' )).
@@ -468,6 +555,7 @@ MCPPharoServer class >> registerReadOnlyToolsOn: server [
 					  names := names select: [ :n | n asLowercase includesSubstring: filter ] ].
 				  server jsonCodec encode: names asArray sorted ])
 			 requiredProfile: #readOnly;
+			 annotations: self readOnlyToolAnnotations;
 			 inputSchema: (self
 					  schemaProperties: { ('filter' -> #( 'string' 'Optional case-insensitive substring filter' )) }
 					  required: #(  ));
@@ -485,6 +573,7 @@ MCPPharoServer class >> registerReadOnlyToolsOn: server [
 					  MCPError signalInvalidParams: 'query must not be empty.' ].
 				  server jsonCodec encode: (self searchQuery: query scope: scope limit: limit) ])
 			 requiredProfile: #readOnly;
+			 annotations: self readOnlyToolAnnotations;
 			 inputSchema: (self
 					  schemaProperties: {
 							  ('query' -> #( 'string' 'Fuzzy or substring search query' )).
@@ -503,6 +592,7 @@ MCPPharoServer class >> registerReadOnlyToolsOn: server [
 				  cls ifNil: [ MCPError signalInvalidParams: 'Class not found: ' , clsName ].
 				  server jsonCodec encode: (self describeClass: cls) ])
 			 requiredProfile: #readOnly;
+			 annotations: self readOnlyToolAnnotations;
 			 inputSchema: (self
 					  schemaProperties: { ('className' -> #( 'string' 'Name of the class to inspect' )) }
 					  required: #( 'className' ));
@@ -533,6 +623,7 @@ MCPPharoServer class >> registerReadOnlyToolsOn: server [
 					         yourself.
 				  server jsonCodec encode: out ])
 			 requiredProfile: #readOnly;
+			 annotations: self readOnlyToolAnnotations;
 			 inputSchema: (self
 					  schemaProperties: {
 							  ('className' -> #( 'string' 'Class name' )).
@@ -566,6 +657,7 @@ MCPPharoServer class >> registerReadOnlyToolsOn: server [
 					               ref printString ].
 				  server jsonCodec encode: formatted asArray ])
 			 requiredProfile: #readOnly;
+			 annotations: self readOnlyToolAnnotations;
 			 inputSchema: (self
 					  schemaProperties: {
 							  ('target' -> #( 'string' 'Selector or Class name' )).
@@ -650,6 +742,7 @@ MCPPharoServer class >> schemaProperties: associationsArray required: requiredAr
 	schema := OrderedDictionary new
 		          at: 'type' put: 'object';
 		          at: 'properties' put: props;
+		          at: 'additionalProperties' put: false;
 		          yourself.
 	requiredArray notEmpty ifTrue: [ schema at: 'required' put: requiredArray ].
 	^ schema
